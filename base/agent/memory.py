@@ -85,6 +85,11 @@ class Memory(ABC):
 
         if head:
             head_summary = await self._summarize_records(head)
+            if not isinstance(head_summary, str) or not head_summary.strip():
+                # A missing summary must not corrupt prior memory or raise on
+                # string concatenation. Keep recent actions for the next step.
+                self._records = tail
+                return
             if self._summary:
                 # Append to existing summary for continuity
                 self._summary += "\n\n" + head_summary

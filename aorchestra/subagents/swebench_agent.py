@@ -26,7 +26,7 @@ You will work in a Docker container with the repository already cloned and check
 ==== Progress ====
 [Step {current_step}/{max_steps}] Remaining: {remaining_steps} step(s)
 {budget_warning}
-If you run out of steps without "finish", your work is lost and marked as timeout.
+Your edits persist in this checkout. Report progress with "finish" before the step limit.
 
 ==== Your Task (from MainAgent) ====
 {task_instruction}
@@ -63,8 +63,8 @@ COMMAND
 <single command here>
 
 RULES:
-- DISCUSSION must contain your step-by-step reasoning
-- COMMAND must contain exactly ONE command on a single line
+- DISCUSSION should briefly describe the next action
+- COMMAND must contain exactly one command. Include the entire block for a multiline ACI edit.
 - After COMMAND line, do NOT add any explanation, examples, or comments
 - Do NOT output anything after the command
 """
@@ -105,128 +105,67 @@ def build_subagent_prompt(
     )
 
 
-def parse_subagent_response(response: str) -> Dict[str, Any]:
-    """
-    Parse SubAgent response to extract DISCUSSION and COMMAND.
-    Handles 'finish' command for reporting back to MainAgent.
-    """
-    discussion = ""
-    command = ""
-    
-    # Pattern for DISCUSSION section
-    discussion_match = re.search(
-        r'DISCUSSION\s*\n(.*?)(?=\nCOMMAND|\Z)', 
-        response, 
-        re.DOTALL | re.IGNORECASE
-    )
-    if discussion_match:
-        discussion = discussion_match.group(1).strip()
-    
-    # Pattern for COMMAND section - extract all content after COMMAND
-    command_match = re.search(
-        r'COMMAND\s*\n(.*?)(?=\n(?:DISCUSSION|OUTPUT)|\Z)',
-        response,
-        re.DOTALL | re.IGNORECASE
-    )
-    if command_match:
-        raw_command = command_match.group(1).strip()
-        
-        # Only take the first meaningful line as the command
-        # This prevents LLM's extra text/thoughts from being included
-        lines = raw_command.split('\n')
-        for line in lines:
-            line = line.strip()
-            # Skip empty lines and comment-like lines
-            if line and not line.startswith('#') and not line.startswith('('):
-                # For multi-line commands like str_replace, create, edit, etc.
-                # we need to capture the full block
-                if any(line.startswith(cmd) for cmd in ['str_replace', 'create', 'edit', 'insert', 'delete_lines']):
-                    # These commands may span multiple lines - use the full raw content
-                    # but stop at obvious non-command text (parenthetical notes, etc.)
-                    clean_lines = []
-                    for l in lines:
-                        # Stop if we hit a line that looks like commentary
-                        if l.strip().startswith('(') or l.strip().startswith('**') or l.strip().startswith('Wait'):
-                            break
-                        clean_lines.append(l)
-                    command = '\n'.join(clean_lines).strip()
-                else:
-                    # Single-line commands: just take the first line
-                    command = line
-                break
-        
-        # If no command found, use the first line anyway
-        if not command and lines:
-            command = lines[0].strip()
-    
-    # Handle finish command (SubAgent specific)
-    # Format: finish <status> <message>
-    # status: done | partial
-    if command.lower().startswith('finish'):
-        # Extract content after 'finish'
-        finish_content = command[6:].strip() if len(command) > 6 else ""
-        
-        # Parse status and message
-        status = "done"  # default
-        message = finish_content or discussion
-        
-        # Check if content starts with a valid status (done or partial)
-        content_lower = finish_content.lower()
-        if content_lower.startswith('done'):
-            status = "done"
-            message = finish_content[4:].strip() or discussion
-        elif content_lower.startswith('partial'):
-            status = "partial"
-            message = finish_content[7:].strip() or discussion
-        
+def parse_subagent_response(response: Optional[str]) -> Dict[str, Any]:
+    """Extract a single explicit command. Prose and empty replies never reach the shell."""
+    def invalid(message):
+        return {"action": "error", "params": {"message": message}, "reasoning": ""}
+
+    if not isinstance(response, str) or not response.strip():
+        return invalid("Empty model response")
+
+    text = response.strip().replace("\r\n", "\n")
+    headers = list(re.finditer(r"(?im)^[ \t]*(?:\*\*)?COMMAND:?(?:\*\*)?:?[ \t]*$", text))
+    if len(headers) > 1:
+        return invalid("Multiple COMMAND sections")
+    if headers:
+        prefix = text[:headers[0].start()].strip()
+        discussion = re.sub(r"(?i)^(?:\*\*)?DISCUSSION:?(?:\*\*)?:?\s*", "", prefix)
+        command = text[headers[0].end():].strip()
+    else:
+        # An unambiguous fenced command is also common on chat endpoints.
+        discussion, command = "", text
+    fence = "```"
+    if fence in command:
+        block = re.fullmatch(r"```(?:bash|sh|shell)?[ \t]*\n(.*?)\n```", command, re.I | re.S)
+        if not block or fence in block.group(1):
+            return invalid("Expected a single complete command block")
+        command = block.group(1).strip()
+    elif not headers:
+        return invalid("Missing COMMAND section")
+
+    if not command or "\x00" in command:
+        return invalid("Missing or invalid command")
+    lines = command.splitlines()
+    name = command.split(maxsplit=1)[0].lower()
+    if name in {"finish", "submit"}:
+        if name == "submit" and command.lower() == "submit":
+            status, message = "done", discussion or "Ready for controller review"
+        else:
+            report = re.fullmatch(r"finish\s+(done|partial)\b[:\s]*(.*)", command, re.I | re.S)
+            if not report:
+                return invalid("Use finish done or finish partial followed by a progress report")
+            status = report.group(1).lower()
+            message = report.group(2).strip() or discussion
         return {
             "action": "finish",
-            "params": {
-                "status": status,
-                "message": message,
-                "completed": [],
-                "issues": [],
-            },
-            "reasoning": discussion
+            "params": {"status": status, "message": message, "completed": [], "issues": []},
+            "reasoning": discussion,
         }
-    
-    # Handle submit command (should not be used by SubAgent, convert to finish)
-    if command.lower() == 'submit':
-        return {
-            "action": "finish",
-            "params": {
-                "status": "done",
-                "message": "SubAgent attempted to submit - converting to finish",
-                "completed": [],
-                "issues": [],
-            },
-            "reasoning": discussion
-        }
-    
-    # Regular ACI or bash command - use aci_command like Baseline
-    if command:
-        return {
-            "action": "aci_command",
-            "params": {"command": command},
-            "reasoning": discussion
-        }
-    
-    # Fallback: extract any command-like content
-    lines = response.strip().split('\n')
-    for line in lines:
-        line = line.strip()
-        if line and not line.startswith('#') and not line.startswith('DISCUSSION'):
-            return {
-                "action": "aci_command",
-                "params": {"command": line},
-                "reasoning": response
-            }
-    
-    return {
-        "action": "error",
-        "params": {"message": "Could not parse response"},
-        "reasoning": response
-    }
+
+    if len(lines) > 1:
+        # Preserve indentation and literal code, including lines beginning with
+        # parentheses, asterisks or comments. Reject trailing unframed commands.
+        endings = {"edit": "end_of_edit", "create": "end_of_create",
+                   "insert": "end_of_insert", "str_replace": ">>>>>>> REPLACE"}
+        if name in endings:
+            if lines[-1].strip() != endings[name]:
+                return invalid("Incomplete multiline edit")
+        else:
+            heredoc = re.search(r"<<-?\s*(['\"]?)(\w+)\1\s*$", lines[0])
+            if not heredoc or lines[-1] != heredoc.group(2) or heredoc.group(2) in lines[1:-1]:
+                return invalid("Use one command per turn")
+
+    return {"action": "aci_command", "params": {"command": command}, "reasoning": discussion}
 
 
 class SWEBenchSubAgent(BaseAgent):
@@ -309,12 +248,8 @@ class SWEBenchSubAgent(BaseAgent):
         
         logger.log_to_file(LogLevel.INFO, f"[SWEBenchSubAgent] Step {current_step} Input:\n{prompt}\n")
         
-        # Query LLM
-        try:
-            resp = await self.llm(prompt)
-        except Exception as e:
-            logger.error(f"[SWEBenchSubAgent] LLM call failed: {e}")
-            resp = "DISCUSSION\nLLM call failed, reporting back.\nCOMMAND\nfinish LLM call failed"
+        # A transport error is not a successful finish. Let the caller handle it.
+        resp = await self.llm(prompt)
         
         # Parse response
         action = self.parse_action(resp)
@@ -332,7 +267,7 @@ class SWEBenchSubAgent(BaseAgent):
                 raw_response=resp
             )
         
-        return action, resp, prompt
+        return action, resp or "", prompt
 
     async def run(self, request: Optional[str] = None) -> str:
         """Main run method (not used in benchmark loop)."""

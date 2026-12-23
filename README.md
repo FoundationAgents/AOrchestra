@@ -116,6 +116,18 @@ Benchmark-specific options:
 
 
 
+### SWE-bench round and step limits
+
+The original example allows 10 controller rounds per issue and 50 steps per delegation. Each delegation starts with a fresh step count and keeps the same checkout. A step limit returns partial progress to the controller. Only submission or exhaustion of controller rounds runs the evaluation. An invalid model response consumes the current turn and produces feedback without an automatic second sample.
+
+The optional extended experiment uses the 100 IDs in `benchmark/swebench/swebench_selected_ids.json`, up to 100 controller rounds and up to 100 steps per delegation. This can allow up to 10,000 subagent steps per issue. It uses a separate output folder and can incur substantial model costs. The CLI does not enforce a dollar budget.
+
+```bash
+python bench_aorchestra_swebench.py --config config/example/benchmarks/aorchestra_swebench_100x100.yaml
+```
+
+An explicit ID file determines the order of the run. A missing file, repeated IDs or IDs outside the configured dataset split stop the run before any model calls. A single configured model is used for every delegation. With multiple models, the controller must choose an available name.
+
 ## Citation
 
 ```bibtex

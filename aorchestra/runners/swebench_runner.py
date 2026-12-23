@@ -6,7 +6,7 @@ import csv
 import json
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional
 
 from base.engine.async_llm import LLMsConfig, create_llm_instance
 from base.engine.logs import logger
@@ -27,17 +27,15 @@ class SWEBenchSubAgentRunner(Runner):
     
     async def run(self, agent, env: Environment) -> LevelResult:
         """Run SubAgent with standard interaction loop."""
-        import inspect
         from base.engine.logs import LogLevel
         
         logger.info(f"[SWEBenchSubAgentRunner] Starting SubAgent execution")
         
         try:
+            # A delegation owns its step counter, not the lifetime of the checkout.
+            obs = await env.start_delegation()
             info = env.get_basic_info()
             agent.reset(info)
-
-            reset_result = env.reset()
-            obs = await reset_result if inspect.isawaitable(reset_result) else reset_result
 
             history = []
             total_reward = 0.0
@@ -92,7 +90,11 @@ class SWEBenchSubAgentRunner(Runner):
                 
                 logger.info(f"\n[SWEBench SubAgent Step {current_step}/{max_steps}] ACTION: {action}")
 
-                obs_next, reward, done, step_info = await env.step(action)
+                # Only the controller may run held-out tests. In particular the
+                # last allowed command must never leak a verdict to a later round.
+                obs_next, reward, done, step_info = await env.step(action, submit_on_limit=False)
+                if not done and current_step == max_steps:
+                    step_info["max_steps_reached"] = True
 
                 step_record = StepRecord(
                     observation=obs,
@@ -288,11 +290,14 @@ class SWEBenchRunner(Runner):
                     },
                 }
                 
-                if action_name == "delegate_task":
+                if action_name == "error":
+                    attempt["main_agent"]["error"] = action_data.get("error")
+                elif action_name == "delegate_task":
                     attempt["sub_agent"] = {
                         "model": result_data.get("model"),
                         "tools_assigned": result_data.get("tools_assigned", []),
                         "steps": result_data.get("steps_taken", 0),
+                        "statistics": result_data.get("statistics", {}),
                         "cost": result_data.get("cost", 0.0),
                         "finish_result": result_data.get("finish_result"),
                         "trace_summary": result_data.get("trace_summary", ""),
@@ -315,6 +320,8 @@ class SWEBenchRunner(Runner):
                 "success": result.total_reward > 0,
                 "done": result.done,
                 "total_attempts": len(history),
+                "max_attempts": self.max_attempts,
+                "submission": "submit" if history and history[-1].action.get("action") == "submit" else "max_attempts",
                 "total_cost": result.cost,
                 "timestamp": result.timestamp,
                 "attempts": attempts,
@@ -398,57 +405,27 @@ class SWEBenchOrchestra(Benchmark):
             csv_summary_path=csv_path,
         )
     
-    def _load_selected_ids(self) -> Optional[Set[str]]:
-        """Load selected instance IDs from file if configured."""
-        if not self.config.selected_ids_file:
-            return None
-        
-        ids_file = self.config.selected_ids_file
-        if not ids_file.exists():
-            logger.warning(f"Selected IDs file not found: {ids_file}")
-            return None
-        
-        try:
-            with ids_file.open("r", encoding="utf-8") as f:
-                ids = json.load(f)
-            if isinstance(ids, list):
-                selected = set(ids)
-                logger.info(f"Loaded {len(selected)} selected instance IDs from {ids_file}")
-                return selected
-            else:
-                logger.warning(f"Selected IDs file should contain a JSON array: {ids_file}")
-                return None
-        except Exception as e:
-            logger.error(f"Failed to load selected IDs from {ids_file}: {e}")
-            return None
-    
     def list_levels(self) -> List[LevelSpec]:
-        """List all available SWE-bench instances."""
+        """Honor an explicit sample in file order or fail before running any tasks."""
         instances = self._data_loader.load_instances()
-        
-        # Load selected IDs filter
-        selected_ids = self._load_selected_ids()
-        
-        levels = []
-        for inst in instances:
-            # Filter by selected IDs if provided
-            if selected_ids is not None and inst.instance_id not in selected_ids:
-                continue
-            
-            self._instances[inst.instance_id] = inst
-            levels.append({
-                "id": inst.instance_id,
-                "_instance": inst,
-            })
-            
-            if self.config.max_tasks and len(levels) >= self.config.max_tasks:
-                break
-        
-        logger.info(f"Loaded {len(levels)} SWE-bench instances for aorchestra")
-        if selected_ids is not None:
-            logger.info(f"  (filtered from {len(selected_ids)} selected IDs)")
-        return levels
-    
+        ids_file = self.config.selected_ids_file
+        if ids_file is not None:
+            ids = json.loads(ids_file.read_text(encoding="utf-8"))
+            if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and i for i in ids):
+                raise ValueError("selected_ids_file must contain a nonempty list of instance IDs")
+            if len(ids) != len(set(ids)):
+                raise ValueError("Duplicate instance IDs in selected_ids_file")
+            available = {inst.instance_id: inst for inst in instances}
+            missing = set(ids) - available.keys()
+            if missing:
+                raise ValueError(f"Selected instances unavailable in dataset split: {sorted(missing)}")
+            instances = [available[i] for i in ids]
+
+        if self.config.max_tasks:
+            instances = instances[:self.config.max_tasks]
+        self._instances = {inst.instance_id: inst for inst in instances}
+        return [{"id": inst.instance_id, "_instance": inst} for inst in instances]
+
     def make_env(self, level: LevelSpec) -> SWEBenchEnvironment:
         """Create environment for a specific instance."""
         instance = level.get("_instance") or self._instances.get(level["id"])

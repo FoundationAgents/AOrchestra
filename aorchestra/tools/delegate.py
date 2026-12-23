@@ -171,6 +171,13 @@ class DelegateTaskTool(BaseAction):
                 last = result.trace[-1]
                 if last.info.get("finished") and last.info.get("finish_result"):
                     finish_result = last.info["finish_result"]
+                elif self.benchmark_type == "swebench":
+                    message = (
+                        "Delegation reached its step limit. Edits are preserved."
+                        if last.info.get("max_steps_reached")
+                        else "Delegation stopped before finish. Check the current worktree."
+                    )
+                    finish_result = {"status": "partial", "message": message}
             
             # 7. Summarize trace (using fixed gemini-3-flash-preview model)
             trace_summary = await self._summarize_trace(result.trace, task_instruction)
@@ -189,13 +196,16 @@ class DelegateTaskTool(BaseAction):
                 "trace_summary": trace_summary,
                 "statistics": {
                     "total_steps": result.steps, 
-                    "max_steps": 30, 
+                    "max_steps": self.env.get_basic_info().max_steps,
                     "completed": result.done
                 },
             }
             
         except Exception as e:
             logger.error(f"[DelegateTool] Error: {e}")
+            if self.benchmark_type == "swebench":
+                # Do not present an infrastructure error as a zero-step timeout.
+                raise
             return {"error": str(e), "steps_taken": 0, "done": False, "cost": 0.0}
             
         finally:
@@ -224,7 +234,7 @@ Steps: {len(trace)}
 Summarize in 5-10 bullets: key progress, problems, remaining issues.
 Output ONLY bullets."""
         elif self.benchmark_type == "swebench":
-            original_question = getattr(self.env, 'instruction', '') or task_instruction
+            original_question = self.env.get_basic_info().instruction
             prompt = f"""You are a trajectory summarizer for a SWE-bench task (GitHub issue fixing).
 Review the SubAgent's execution trace and compare against the original issue.
 
@@ -265,7 +275,8 @@ Be specific and concise. Output ONLY the two sections above."""
             review_llm = create_llm_instance(
                 LLMsConfig.default().get("gemini-3-flash-preview")
             )
-            return (await review_llm(prompt)).strip()
+            summary = await review_llm(prompt)
+            return summary.strip() if isinstance(summary, str) and summary.strip() else f"Steps: {len(trace)}"
         except Exception as e:
             logger.warning(f"[DelegateTool] Trace summarization failed: {e}")
             return f"Steps: {len(trace)}"

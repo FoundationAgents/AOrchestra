@@ -13,6 +13,7 @@ from base.engine.async_llm import ModelPricing
 from base.engine.logs import logger, LogLevel
 from benchmark.common.env import BasicInfo
 from aorchestra.common.utils import parse_json_response, indent_text
+from aorchestra.common.swebench import parse_decision
 
 
 def build_model_pricing_table(
@@ -104,7 +105,7 @@ class MainAgent(BaseAgent):
         
         for e in self.task_entries:
             emoji = "✅" if e["status"] == "done" else "⚠️"
-            steps_info = f'{e.get("steps_taken", "?")}/{e.get("max_steps", 30)}'
+            steps_info = f'{e.get("steps_taken", "?")}/{e.get("max_steps", "?")}'
             model_display = e.get("model", "?")
             
             # Model name masking
@@ -165,6 +166,8 @@ class MainAgent(BaseAgent):
         logger.info(f"[MainAgent] Step {self.attempt}/{self.max_attempts}")
         
         subtask_history = self._format_subtask_history()
+        if self.benchmark_type == "swebench" and self.history and self.history[-1]["action"] == "error":
+            subtask_history += "\n\nPrevious decision rejected. No tool ran. " + self.history[-1]["error"]
         logger.info(f"[MainAgent] Subtask history:\n{subtask_history}")
         
         # Build prompt
@@ -198,7 +201,18 @@ class MainAgent(BaseAgent):
         logger.log_to_file(LogLevel.INFO, response_msg)
         
         # Parse decision
-        decision = parse_json_response(resp)
+        if self.benchmark_type == "swebench":
+            try:
+                decision = parse_decision(resp, self.masked_sub_models)
+            except ValueError as exc:
+                # Consume one normal round. Keep the worktree and give the next
+                # decision actionable feedback without a hidden model retry.
+                failed = {"action": "error", "error": str(exc)}
+                self.history.append(failed)
+                logger.warning(f"[MainAgent] Invalid SWE-bench decision: {exc}")
+                return failed, resp or ""
+        else:
+            decision = parse_json_response(resp)
         
         # Log parsed decision
         decision_msg = f"\n{'='*80}\n[MainAgent Attempt {self.attempt}] PARSED DECISION:\n{'='*80}\n{json.dumps(decision, indent=2, ensure_ascii=False)}\n{'='*80}\n"
@@ -269,9 +283,9 @@ Return JSON: {{"action": "...", "reasoning": "...", "params": {{...}}}}"""
                 entry_summary = finish_result.get('summary', '')
             else:
                 entry_status = 'partial'
-                entry_message = 'SubAgent did not finish (max steps reached).'
+                entry_message = result.get("error") or "SubAgent did not report completion."
                 entry_completed = []
-                entry_issues = ['SubAgent timeout - did not call finish']
+                entry_issues = [entry_message]
                 entry_result = '-'
                 entry_summary = ''
             
@@ -281,7 +295,7 @@ Return JSON: {{"action": "...", "reasoning": "...", "params": {{...}}}}"""
                 "instruction": params.get('task_instruction', 'N/A'),
                 "model": params.get('model', 'unknown'),
                 "steps_taken": result.get('steps_taken', 0),
-                "max_steps": result.get('statistics', {}).get('max_steps', 30),
+                "max_steps": result.get('statistics', {}).get('max_steps', '?'),
                 "cost": result.get('cost', 0),
                 "message": entry_message,
                 "completed": entry_completed,

@@ -1,4 +1,5 @@
 """SWE-bench prompts for MainAgent."""
+import json
 from typing import Any, Dict, List
 
 from aorchestra.main_agent import build_model_pricing_table
@@ -27,8 +28,8 @@ SubAgent uses ACI (Agentic Code Interface) commands to navigate and edit code.
 === BASH ===
 - Any bash command (ls, cat, grep, python, pytest, etc.)
 
-=== SUBMIT ===
-- submit: Submit fix and run official tests
+=== REPORT PROGRESS ===
+- finish done or finish partial: Return progress to the controller
 """.strip()
 
 
@@ -49,6 +50,7 @@ class SWEBenchMainAgentPrompt:
     ) -> str:
         remaining_attempts = max_attempts - attempt_index + 1
         model_pricing_table = build_model_pricing_table(sub_models, model_to_alias)
+        example_model = json.dumps(sub_models[0])
         
         # Extract repository info from metadata
         repo = meta.get("repo", "unknown")
@@ -84,6 +86,8 @@ INSTANCE: {instance_id}
    - ⚠️ status="partial" → Use 'delegate_task' with guidance on next steps
 
 CRITICAL: SWE-BENCH CONTAINER BEHAVIOR
+- All delegates work in the same checkout for this issue. Edits persist between delegations.
+- You can only call delegate_task or submit. Shell and editing commands are for subagents only.
 - When SubAgent reports status="done" with passing tests, use 'submit' to trigger final evaluation
 - 'submit' runs the official test suite (FAIL_TO_PASS + PASS_TO_PASS tests) to determine success
 
@@ -99,11 +103,11 @@ CRITICAL: SWE-BENCH CONTAINER BEHAVIOR
 ==== SUBTASK HISTORY ====
 {subtask_history if subtask_history else "No subtasks completed yet."}
 
-==== AVAILABLE TOOLS ====
+==== SUBAGENT COMMANDS (not controller actions) ====
 {SWEBENCH_TOOLS_DESCRIPTION}
 
 ==== OUTPUT ====
-Return JSON:
+Return exactly one JSON object. Choose a model name exactly as shown in the model table.
 
 If SubAgent status="done" AND tests pass:
 {{
@@ -119,7 +123,7 @@ If SubAgent status="done" BUT tests fail or incomplete:
   "params": {{
     "task_instruction": "CRITICAL: Previous fix incomplete. [specific next steps needed]",
     "context": "⚠️ ISSUE: [what failed]\\n- ✅ DONE: [completed work]\\n- ❌ TODO: [remaining work]",
-    "model": "one of {sub_models}"
+    "model": {example_model}
   }}
 }}
 
@@ -130,7 +134,7 @@ If SubAgent status="partial":
   "params": {{
     "task_instruction": "Continue: [specific next steps based on SUBTASK HISTORY]",
     "context": "From previous attempt:\\n- ✅ WORKED: [keep these]\\n- ❌ FAILED: [avoid these]",
-    "model": "one of {sub_models}"
+    "model": {example_model}
   }}
 }}
 """.strip()

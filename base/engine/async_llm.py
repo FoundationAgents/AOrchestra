@@ -358,7 +358,7 @@ class AsyncLLM:
         record_cost(self.config.model, input_tokens, output_tokens, usage_record["total_cost"])
 
         # Return text or multimodal content (API returns content as provided)
-        ret = response.choices[0].message.content
+        ret = response.choices[0].message.content if response.choices else None
         logger.log_to_file(LogLevel.INFO, f"LLM Response: {ret}")
 
         return ret
