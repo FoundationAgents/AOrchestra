@@ -125,7 +125,7 @@ class SWEBenchSubAgentRunner(Runner):
             return result
             
         except Exception as e:
-            logger.error(f"[SWEBenchSubAgentRunner] SubAgent execution failed: {e}", exc_info=True)
+            logger.error(f"[SWEBenchSubAgentRunner] SubAgent execution failed: {e}")
             raise
 
 
@@ -191,8 +191,6 @@ class SWEBenchRunner(Runner):
         total_reward = 0.0
         total_sub_cost = 0.0
         done = False
-        level_result = None
-        exception_occurred = None
         
         try:
             for attempt_idx in range(self.max_attempts):
@@ -201,7 +199,7 @@ class SWEBenchRunner(Runner):
                 try:
                     action, resp = await main_agent.step(None, history)
                 except Exception as step_error:
-                    logger.error(f"[SWEBenchOrchestra] MainAgent.step() FAILED: {step_error}", exc_info=True)
+                    logger.error(f"[SWEBenchOrchestra] MainAgent.step() FAILED: {step_error}")
                     raise
                 
                 action_name = action.get("action")
@@ -236,20 +234,11 @@ class SWEBenchRunner(Runner):
                 executor = getattr(env, "_executor", None)
                 container_ready = hasattr(env, '_container_started') and env._container_started
                 
-                if container_ready and executor and hasattr(executor, "run_tests"):
-                    try:
-                        reward = await executor.run_tests()
-                        total_reward = float(reward if isinstance(reward, (int, float)) else 0.0)
-                        done = True
-                    except Exception as e:
-                        logger.error(f"[SWEBenchOrchestra] Forced submit failed: {e}")
-                        done = True
-                        total_reward = 0.0
-            
-        except Exception as e:
-            logger.error(f"[SWEBenchOrchestra] Exception: {e}", exc_info=True)
-            exception_occurred = e
-            
+                if not (container_ready and executor and hasattr(executor, "run_tests")):
+                    raise RuntimeError("No active SWE-bench environment to submit")
+                reward, _ = await executor.run_tests()
+                total_reward = float(reward)
+                done = True
         finally:
             # Cleanup
             if hasattr(env, 'close'):
@@ -258,37 +247,25 @@ class SWEBenchRunner(Runner):
                 except Exception as e:
                     logger.error(f"[SWEBenchOrchestra] Cleanup error: {e}")
             
-            # Build result
-            try:
-                usage = main_agent.llm.get_usage_summary() if main_agent else {}
-                main_cost = usage.get("total_cost", 0.0)
-                total_cost = main_cost + total_sub_cost
-                
-                level_result = LevelResult(
-                    model=usage.get("model", self.main_model),
-                    total_reward=total_reward,
-                    steps=len(history),
-                    done=done,
-                    trace=history,
-                    cost=total_cost,
-                    input_tokens=usage.get("total_input_tokens", 0),
-                    output_tokens=usage.get("total_output_tokens", 0),
-                )
-                
-                if self.trajectory_dir:
-                    self._save_trajectory(env_info, level_result, main_agent, history)
-                
-                if self.csv_summary_path:
-                    await self._save_csv(env_info.env_id, level_result)
-                    
-            except Exception as save_error:
-                logger.error(f"[SWEBenchOrchestra] Save error: {save_error}")
-            
-            if exception_occurred:
-                raise exception_occurred
-            
-            return level_result
-    
+        # Only a completed run has a score. Returning inside finally would
+        # suppress cancellation and log an incomplete run as a failed task.
+        usage = main_agent.llm.get_usage_summary() if main_agent else {}
+        level_result = LevelResult(
+            model=usage.get("model", self.main_model),
+            total_reward=total_reward,
+            steps=len(history),
+            done=done,
+            trace=history,
+            cost=usage.get("total_cost", 0.0) + total_sub_cost,
+            input_tokens=usage.get("total_input_tokens", 0),
+            output_tokens=usage.get("total_output_tokens", 0),
+        )
+        if self.trajectory_dir:
+            self._save_trajectory(env_info, level_result, main_agent, history)
+        if self.csv_summary_path:
+            await self._save_csv(env_info.env_id, level_result)
+        return level_result
+
     def _save_trajectory(self, info: BasicInfo, result: LevelResult, 
                          main_agent, history: List[StepRecord]) -> None:
         """Save detailed trajectory."""
