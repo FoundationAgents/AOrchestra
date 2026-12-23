@@ -120,11 +120,15 @@ Benchmark-specific options:
 
 The original example allows 10 controller rounds per issue and 50 steps per delegation. Each delegation starts with a fresh step count and keeps the same checkout. A step limit returns partial progress to the controller. Only submission or exhaustion of controller rounds runs the evaluation. An invalid model response consumes the current turn and produces feedback without an automatic second sample.
 
-The optional extended experiment uses the 100 IDs in `benchmark/swebench/swebench_selected_ids.json`, up to 100 controller rounds and up to 100 steps per delegation. This can allow up to 10,000 subagent steps per issue. It uses a separate output folder and can incur substantial model costs. The CLI does not enforce a dollar budget.
+For the [paper's step limits](https://arxiv.org/pdf/2602.03786#page=6) on the 100 public IDs in `benchmark/swebench/swebench_selected_ids.json`, use the following configuration. It runs the current implementation with Gemini 3 Flash Preview. The original demonstration YAML selects a smaller validation sample.
 
 ```bash
-python bench_aorchestra_swebench.py --config config/example/benchmarks/aorchestra_swebench_100x100.yaml
+python bench_aorchestra_swebench.py --config config/example/benchmarks/aorchestra_swebench_10x50.yaml
 ```
+
+The separate `aorchestra_swebench_100x100.yaml` experiment raises both limits to 100 on the same IDs, allowing up to 10,000 subagent steps per issue. Report it separately. For pass@1 use a clean results directory, keep the first submission for every issue and avoid `--skip-completed`, which retries unsuccessful issues.
+
+SWE-bench trajectory totals include the controller, delegated work, memory compression and trace reviews. For Gemini 3 Flash Preview, the estimate includes thinking tokens reported in the total and uses full input prices. Cached-input discounts and other billing adjustments can change actual charges. The CLI does not enforce a dollar budget.
 
 An explicit ID file determines the order of the run. A missing file, repeated IDs or IDs outside the configured dataset split stop the run before any model calls. A single configured model is used for every delegation. With multiple models, the controller must choose an available name.
 

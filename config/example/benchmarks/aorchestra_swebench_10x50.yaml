@@ -1,0 +1,14 @@
+# Paper step limits, using the public 100-issue sample and the current runner.
+# Use a fresh results directory for each independent pass@1 evaluation.
+main_model: "gemini-3-flash-preview"
+sub_models:
+  - "gemini-3-flash-preview"
+dataset_name: "SWE-bench/SWE-bench_Verified"
+split: "test"
+selected_ids_file: "benchmark/swebench/swebench_selected_ids.json"
+max_tasks: 100
+max_attempts: 10
+max_steps: 50
+max_concurrency: 3
+docker_timeout: 1800
+result_folder: "workspace/logs/swebench_aorchestra_10x50"

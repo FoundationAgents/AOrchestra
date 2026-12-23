@@ -180,12 +180,12 @@ class DelegateTaskTool(BaseAction):
                     finish_result = {"status": "partial", "message": message}
             
             # 7. Summarize trace (using fixed gemini-3-flash-preview model)
-            trace_summary = await self._summarize_trace(result.trace, task_instruction)
+            trace_summary, review_usage = await self._summarize_trace(result.trace, task_instruction)
             
             # Convert StepRecord objects to dicts for JSON serialization
             trace_serializable = [_make_serializable(step) for step in result.trace] if result.trace else []
             
-            return {
+            report = {
                 "model": real_model,
                 "tools_assigned": tools,
                 "steps_taken": result.steps,
@@ -200,6 +200,15 @@ class DelegateTaskTool(BaseAction):
                     "completed": result.done
                 },
             }
+            if self.benchmark_type == "swebench":
+                # Memory compression runs on the child LLM. The reviewer has
+                # its own tracker, including when the summary text is empty.
+                review_cost = review_usage.get("total_cost", 0.0)
+                report["cost"] += review_cost
+                report["input_tokens"] = result.input_tokens + review_usage.get("total_input_tokens", 0)
+                report["output_tokens"] = result.output_tokens + review_usage.get("total_output_tokens", 0)
+                report["statistics"]["review_cost"] = review_cost
+            return report
             
         except Exception as e:
             logger.error(f"[DelegateTool] Error: {e}")
@@ -213,10 +222,10 @@ class DelegateTaskTool(BaseAction):
             if original_instruction is not None and hasattr(self.env, 'instruction'):
                 self.env.instruction = original_instruction
     
-    async def _summarize_trace(self, trace, task_instruction: str) -> str:
+    async def _summarize_trace(self, trace, task_instruction: str) -> tuple[str, dict]:
         """Summarize execution trace (using fixed gemini-3-flash-preview model)"""
         if not trace:
-            return "No steps executed"
+            return "No steps executed", {}
         
         trace_text = self._trace_formatter.format_trace(trace)
         
@@ -276,7 +285,9 @@ Be specific and concise. Output ONLY the two sections above."""
                 LLMsConfig.default().get("gemini-3-flash-preview")
             )
             summary = await review_llm(prompt)
-            return summary.strip() if isinstance(summary, str) and summary.strip() else f"Steps: {len(trace)}"
+            text = summary.strip() if isinstance(summary, str) and summary.strip() else f"Steps: {len(trace)}"
+            usage = review_llm.get_usage_summary() if self.benchmark_type == "swebench" else {}
+            return text, usage
         except Exception as e:
             logger.warning(f"[DelegateTool] Trace summarization failed: {e}")
-            return f"Steps: {len(trace)}"
+            return f"Steps: {len(trace)}", {}

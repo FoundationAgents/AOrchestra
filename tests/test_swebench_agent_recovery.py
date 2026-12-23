@@ -162,11 +162,17 @@ def test_missing_summary_keeps_previous_context():
 
 def test_extended_config_has_a_distinct_output_and_fixed_100_ids():
     root = Path(__file__).resolve().parents[1] / "config/example/benchmarks"
-    paper = SWEBenchOrchestraConfig.load(root / "aorchestra_swebench.yaml")
+    original = SWEBenchOrchestraConfig.load(root / "aorchestra_swebench.yaml")
+    paper = SWEBenchOrchestraConfig.load(root / "aorchestra_swebench_10x50.yaml")
     larger = SWEBenchOrchestraConfig.load(root / "aorchestra_swebench_100x100.yaml")
-    assert (paper.max_attempts, paper.max_steps) == (10, 50)
+    assert (original.max_attempts, original.max_steps) == (10, 50)
+    assert (paper.max_attempts, paper.max_steps, paper.max_tasks) == (10, 50, 100)
     assert (larger.max_attempts, larger.max_steps, larger.max_tasks) == (100, 100, 100)
-    assert larger.result_folder != paper.result_folder
+    assert len({original.result_folder, paper.result_folder, larger.result_folder}) == 3
+    assert paper.main_model == larger.main_model == MODEL
+    assert paper.sub_models == larger.sub_models == [MODEL]
+    assert paper.selected_ids_file == larger.selected_ids_file
+    assert paper.dataset_name == larger.dataset_name and paper.split == larger.split == "test"
     assert len(set(json.loads(larger.selected_ids_file.read_text()))) == 100
 
 
@@ -236,3 +242,58 @@ def test_valid_multi_model_selection():
     decision = json.loads(DELEGATE)
     decision["params"]["model"] = "second"
     assert parse_decision(json.dumps(decision), ["first", "second"]) == decision
+
+
+@pytest.mark.parametrize(("total", "completion", "expected"), [
+    (80, 12, 30), (80, 30, 30), (80, None, 30), (75, 30, 30), (None, 12, 12),
+])
+def test_gemini_accounts_for_thinking_once(monkeypatch, total, completion, expected):
+    from base.engine.async_llm import LLMConfig
+    usage = SimpleNamespace(prompt_tokens=50, completion_tokens=completion, total_tokens=total)
+    call = AsyncMock(return_value=SimpleNamespace(usage=usage, choices=[]))
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=call)))
+    monkeypatch.setattr("base.engine.async_llm.AsyncOpenAI", lambda **kw: client)
+    llm = AsyncLLM(LLMConfig(dict(model=MODEL, key="offline")))
+    assert asyncio.run(llm("example")) is None
+    assert llm.get_usage_summary()["total_output_tokens"] == expected
+    assert call.await_args.kwargs["reasoning_effort"] == "high"
+    call.assert_awaited_once()
+
+
+@pytest.mark.parametrize("review", ["test passed", None])
+def test_run_accounts_for_controller_child_memory_and_review(monkeypatch, tmp_path, review):
+    from base.engine.cost_monitor import CostMonitor
+    config = LLMsConfig({MODEL: {"api_key": "offline", "base_url": "https://example.invalid"}})
+    monkeypatch.setattr(LLMsConfig, "_default_config", config)
+    responses = [DELEGATE] + ["COMMAND\npwd"] * 19 + ["COMMAND\nfinish done fixed", "memory", review, SUBMIT]
+    requests = []
+
+    async def reply(**kwargs):
+        requests.append(kwargs["messages"][-1]["content"])
+        message = SimpleNamespace(content=responses.pop(0))
+        usage = SimpleNamespace(prompt_tokens=50, completion_tokens=12, total_tokens=80)
+        return SimpleNamespace(usage=usage, choices=[SimpleNamespace(message=message)])
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=reply)))
+    monkeypatch.setattr("base.engine.async_llm.AsyncOpenAI", lambda **kw: client)
+    env = make_env(tmp_path, steps=20)
+    runner = SWEBenchRunner(MODEL, [MODEL], max_attempts=2, trajectory_dir=tmp_path / "trace")
+
+    async def run():
+        await env.reset()
+        return await runner.run(None, env)
+
+    with CostMonitor() as monitor:
+        result = asyncio.run(run())
+    assert not responses and monitor.call_count == len(requests) == 24
+    assert requests[-3].lstrip().startswith("You are the memory compression module")
+    assert requests[-2].startswith("You are a trajectory summarizer")
+    assert result.input_tokens == monitor.total_input_tokens == 24 * 50
+    assert result.output_tokens == monitor.total_output_tokens == 24 * 30
+    assert result.cost == pytest.approx(24 * (50 * 0.50 + 30 * 3.00) / 1_000_000)
+    assert result.cost == pytest.approx(monitor.total_cost)
+    trace = json.loads(next((tmp_path / "trace").glob("*.json")).read_text())
+    assert trace["total_cost"] == result.cost
+    assert trace["input_tokens"] == result.input_tokens
+    assert trace["output_tokens"] == result.output_tokens
+    assert trace["attempts"][0]["sub_agent"]["statistics"]["review_cost"] == pytest.approx(result.cost / 24)

@@ -192,6 +192,8 @@ class SWEBenchRunner(Runner):
         history = []
         total_reward = 0.0
         total_sub_cost = 0.0
+        sub_input_tokens = 0
+        sub_output_tokens = 0
         done = False
         
         try:
@@ -213,6 +215,8 @@ class SWEBenchRunner(Runner):
                 if action_name == "delegate_task":
                     sub_cost = result.get("cost", 0.0)
                     total_sub_cost += sub_cost
+                    sub_input_tokens += result.get("input_tokens", 0)
+                    sub_output_tokens += result.get("output_tokens", 0)
                 
                 history.append(StepRecord(
                     observation={},
@@ -259,8 +263,8 @@ class SWEBenchRunner(Runner):
             done=done,
             trace=history,
             cost=usage.get("total_cost", 0.0) + total_sub_cost,
-            input_tokens=usage.get("total_input_tokens", 0),
-            output_tokens=usage.get("total_output_tokens", 0),
+            input_tokens=usage.get("total_input_tokens", 0) + sub_input_tokens,
+            output_tokens=usage.get("total_output_tokens", 0) + sub_output_tokens,
         )
         if self.trajectory_dir:
             self._save_trajectory(env_info, level_result, main_agent, history)
@@ -323,6 +327,8 @@ class SWEBenchRunner(Runner):
                 "max_attempts": self.max_attempts,
                 "submission": "submit" if history and history[-1].action.get("action") == "submit" else "max_attempts",
                 "total_cost": result.cost,
+                "input_tokens": result.input_tokens,
+                "output_tokens": result.output_tokens,
                 "timestamp": result.timestamp,
                 "attempts": attempts,
             }

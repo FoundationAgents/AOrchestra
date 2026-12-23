@@ -319,15 +319,6 @@ class AsyncLLM:
                 max_completion_tokens=tokens_to_use,
                 **sampling_params,
             )
-        # Gemini-3-Flash requires reasoning_effort parameter for thinking route
-        elif self.config.model == "gemini-3-flash-preview":
-            response = await self.aclient.chat.completions.create(
-                model=self.config.model,
-                messages=message,
-                max_tokens=tokens_to_use,
-                **sampling_params,
-                reasoning_effort="high"
-            )
         # Only gpt-series support max_completion_tokens.
         elif tokens_to_use is not None and "o3" not in self.config.model:
             response = await self.aclient.chat.completions.create(
@@ -346,6 +337,12 @@ class AsyncLLM:
         # Extract token usage from response
         input_tokens = response.usage.prompt_tokens
         output_tokens = response.usage.completion_tokens
+        if self.config.model == "gemini-3-flash-preview":
+            # On Google's compatibility endpoint the total can include thinking
+            # tokens omitted from completion_tokens. Count them at most once.
+            total = getattr(response.usage, "total_tokens", None)
+            if total is not None:
+                output_tokens = max(output_tokens or 0, total - input_tokens)
 
         # Track token usage and calculate cost
         usage_record = self.usage_tracker.add_usage(
