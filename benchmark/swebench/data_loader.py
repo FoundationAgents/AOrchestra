@@ -21,6 +21,8 @@ class SWEBenchInstance:
     environment_setup_commit: Optional[str] = None
     FAIL_TO_PASS: Optional[List[str]] = None
     PASS_TO_PASS: Optional[List[str]] = None
+    eval_script: str | None = None
+    log_parser: str | None = None
     
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "SWEBenchInstance":
@@ -53,6 +55,8 @@ class SWEBenchInstance:
             environment_setup_commit=data.get("environment_setup_commit"),
             FAIL_TO_PASS=fail_to_pass,
             PASS_TO_PASS=pass_to_pass,
+            eval_script=data.get("eval_script"),
+            log_parser=data.get("log_parser"),
         )
 
 
