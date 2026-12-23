@@ -125,6 +125,7 @@ class SWEBenchEnvironment(Environment):
         self._done = False
         self._command_history: List[str] = []
         self._patch_submitted: bool = False
+        self._container_started = False
 
         # Logs directory
         if config.timestamp:
@@ -329,7 +330,24 @@ COMMAND
             "base_commit": self.instance.base_commit,
         }
 
-    async def step(self, action: Action) -> Tuple[Observation, float, bool, Dict[str, Any]]:
+    async def start_delegation(self) -> Observation:
+        """Start a fresh step budget in the same issue's ungraded checkout."""
+        if self._done or self._patch_submitted:
+            raise RuntimeError("Cannot delegate after the checkout has been graded")
+        if not self._container_started:
+            return await self.reset()
+        self._steps = 0
+        state_info = self._get_state_info()
+        return {
+            "output": f"Working in /testbed. Prior edits are preserved.\n{state_info}",
+            "state_info": state_info,
+            "current_step": 0,
+            "max_steps": self.config.max_steps,
+        }
+
+    async def step(
+        self, action: Action, *, submit_on_limit: bool = True
+    ) -> Tuple[Observation, float, bool, Dict[str, Any]]:
         """Execute action and return observation, reward, done, info."""
         if self._done:
             raise RuntimeError("Environment already finished. Call reset() first.")
@@ -367,7 +385,7 @@ COMMAND
                 "max_steps": self.config.max_steps,
             }
 
-            if self._steps >= self.config.max_steps:
+            if submit_on_limit and self._steps >= self.config.max_steps:
                 self._done = True
                 reward, test_results = await self._executor.run_tests()
                 observation["message"] = "Max steps reached, running tests"
@@ -411,7 +429,7 @@ COMMAND
                 "max_steps": self.config.max_steps,
             }
 
-            if self._steps >= self.config.max_steps:
+            if submit_on_limit and self._steps >= self.config.max_steps:
                 self._done = True
                 reward, test_results = await self._executor.run_tests()
                 observation["message"] = "Max steps reached, running tests"
@@ -577,6 +595,7 @@ COMMAND
     async def close(self):
         """Close environment and cleanup resources."""
         await self._executor.cleanup()
+        self._container_started = False
 
 
 class SWEBenchRunner(IncrementalRunner):

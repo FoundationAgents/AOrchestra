@@ -1,0 +1,14 @@
+# Extended single-attempt experiment. The paper configuration remains 10 x 50.
+# Both limits are per issue or delegation. Monitor provider spend separately.
+main_model: "gemini-3-flash-preview"
+sub_models:
+  - "gemini-3-flash-preview"
+dataset_name: "SWE-bench/SWE-bench_Verified"
+split: "test"
+selected_ids_file: "benchmark/swebench/swebench_selected_ids.json"
+max_tasks: 100
+max_attempts: 100
+max_steps: 100
+max_concurrency: 3
+docker_timeout: 1800
+result_folder: "workspace/logs/swebench_aorchestra_100x100"

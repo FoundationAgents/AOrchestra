@@ -171,14 +171,21 @@ class DelegateTaskTool(BaseAction):
                 last = result.trace[-1]
                 if last.info.get("finished") and last.info.get("finish_result"):
                     finish_result = last.info["finish_result"]
+                elif self.benchmark_type == "swebench":
+                    message = (
+                        "Delegation reached its step limit. Edits are preserved."
+                        if last.info.get("max_steps_reached")
+                        else "Delegation stopped before finish. Check the current worktree."
+                    )
+                    finish_result = {"status": "partial", "message": message}
             
             # 7. Summarize trace (using fixed gemini-3-flash-preview model)
-            trace_summary = await self._summarize_trace(result.trace, task_instruction)
+            trace_summary, review_usage = await self._summarize_trace(result.trace, task_instruction)
             
             # Convert StepRecord objects to dicts for JSON serialization
             trace_serializable = [_make_serializable(step) for step in result.trace] if result.trace else []
             
-            return {
+            report = {
                 "model": real_model,
                 "tools_assigned": tools,
                 "steps_taken": result.steps,
@@ -189,13 +196,25 @@ class DelegateTaskTool(BaseAction):
                 "trace_summary": trace_summary,
                 "statistics": {
                     "total_steps": result.steps, 
-                    "max_steps": 30, 
+                    "max_steps": self.env.get_basic_info().max_steps,
                     "completed": result.done
                 },
             }
+            if self.benchmark_type == "swebench":
+                # Memory compression runs on the child LLM. The reviewer has
+                # its own tracker, including when the summary text is empty.
+                review_cost = review_usage.get("total_cost", 0.0)
+                report["cost"] += review_cost
+                report["input_tokens"] = result.input_tokens + review_usage.get("total_input_tokens", 0)
+                report["output_tokens"] = result.output_tokens + review_usage.get("total_output_tokens", 0)
+                report["statistics"]["review_cost"] = review_cost
+            return report
             
         except Exception as e:
             logger.error(f"[DelegateTool] Error: {e}")
+            if self.benchmark_type == "swebench":
+                # Do not present an infrastructure error as a zero-step timeout.
+                raise
             return {"error": str(e), "steps_taken": 0, "done": False, "cost": 0.0}
             
         finally:
@@ -203,10 +222,10 @@ class DelegateTaskTool(BaseAction):
             if original_instruction is not None and hasattr(self.env, 'instruction'):
                 self.env.instruction = original_instruction
     
-    async def _summarize_trace(self, trace, task_instruction: str) -> str:
+    async def _summarize_trace(self, trace, task_instruction: str) -> tuple[str, dict]:
         """Summarize execution trace (using fixed gemini-3-flash-preview model)"""
         if not trace:
-            return "No steps executed"
+            return "No steps executed", {}
         
         trace_text = self._trace_formatter.format_trace(trace)
         
@@ -224,7 +243,7 @@ Steps: {len(trace)}
 Summarize in 5-10 bullets: key progress, problems, remaining issues.
 Output ONLY bullets."""
         elif self.benchmark_type == "swebench":
-            original_question = getattr(self.env, 'instruction', '') or task_instruction
+            original_question = self.env.get_basic_info().instruction
             prompt = f"""You are a trajectory summarizer for a SWE-bench task (GitHub issue fixing).
 Review the SubAgent's execution trace and compare against the original issue.
 
@@ -265,7 +284,10 @@ Be specific and concise. Output ONLY the two sections above."""
             review_llm = create_llm_instance(
                 LLMsConfig.default().get("gemini-3-flash-preview")
             )
-            return (await review_llm(prompt)).strip()
+            summary = await review_llm(prompt)
+            text = summary.strip() if isinstance(summary, str) and summary.strip() else f"Steps: {len(trace)}"
+            usage = review_llm.get_usage_summary() if self.benchmark_type == "swebench" else {}
+            return text, usage
         except Exception as e:
             logger.warning(f"[DelegateTool] Trace summarization failed: {e}")
-            return f"Steps: {len(trace)}"
+            return f"Steps: {len(trace)}", {}
